@@ -22,8 +22,9 @@ from common import GAME, PROTON, ROOT, WORK, Failure, product_key, proton, run_p
 GIB = 1024 ** 3
 MIB = 1024 ** 2
 SCREENS = WORK / "update-screens"
-MAX_SCREENS = 60
+MAX_SCREENS = 100     # newest screenshots kept in work/update-screens
 SCAN_EVERY = 10      # seconds between progress reports
+HEARTBEAT = 30       # seconds between status lines and screenshots
 SETTLE = 60          # quiet seconds after an applied update before the updater is closed
 IDLE = 240           # quiet seconds without any update activity: no update was offered
 LIMIT = 3 * 3600     # absolute limit for download and installation
@@ -93,16 +94,28 @@ def parse_details(output):
     return result
 
 
+class Unreadable(Exception):
+    pass
+
+
 def dialogs(tag, env):
-    tops = parse_tree(winedbg(tag, env, ["info wnd"]))
-    for top in tops:
-        del top["children"][40:]
-    nodes = [node for top in tops for node in [top, *top["children"]]]
-    if not nodes:
-        return []
-    details = parse_details(winedbg(tag, env, [f"info * wnd 0x{node['handle']}" for node in nodes]))
+    try:
+        listing = winedbg(tag, env, ["info wnd"])
+        tops = parse_tree(listing)
+        for top in tops:
+            del top["children"][40:]
+        nodes = [node for top in tops for node in [top, *top["children"]]]
+        if not nodes:
+            if "Window handle" not in listing:
+                raise Unreadable("winedbg returned no window list")
+            return []
+        details = parse_details(winedbg(tag, env, [f"info * wnd 0x{node['handle']}" for node in nodes]))
+    except subprocess.TimeoutExpired:
+        raise Unreadable("winedbg timed out") from None
+    except (OSError, subprocess.SubprocessError) as error:
+        raise Unreadable(f"winedbg failed ({type(error).__name__})") from None
     if len(details) != len(nodes) or any(d["class"] != n["class"] for d, n in zip(details, nodes)):
-        return []  # the windows changed between both winedbg calls; look again next round
+        raise Unreadable("the windows changed while they were read")
     for node, detail in zip(nodes, details):
         node.update(text=detail["text"], rect=detail["rect"])
     return tops
@@ -162,6 +175,22 @@ def key_field(top):
     return edits[0] if len(edits) == 1 else None
 
 
+def visible_windows(env):
+    """Titles of the visible X windows; cheap and independent of winedbg."""
+    try:
+        result = subprocess.run(["xdotool", "search", "--onlyvisible", "--name", "."], env=env,
+                                capture_output=True, text=True, timeout=10)
+        titles = []
+        for window in result.stdout.split()[:20]:
+            name = subprocess.run(["xdotool", "getwindowname", window], env=env, capture_output=True,
+                                  text=True, errors="replace", timeout=10)
+            if name.returncode == 0 and name.stdout.strip():
+                titles.append(clean(name.stdout.strip()))
+        return titles
+    except (OSError, subprocess.SubprocessError):
+        return []
+
+
 def center(node):
     left, top, right, bottom = node["rect"]
     return str((left + right) // 2), str((top + bottom) // 2)
@@ -209,20 +238,24 @@ def xwd_to_png(data):
 
 class Screens:
     def __init__(self, env):
-        self.env, self.count = env, 0
+        self.env, self.count, self.failed = env, 0, False
         SCREENS.mkdir(parents=True, exist_ok=True)
         for old in SCREENS.glob("*.png"):
             old.unlink()
 
     def take(self, reason):
-        if self.count >= MAX_SCREENS:
-            return
-        with suppress(OSError, ValueError, struct.error, subprocess.SubprocessError):
+        try:
             dump = subprocess.run(["xwd", "-root", "-silent"], env=self.env, capture_output=True,
                                   timeout=30, check=True).stdout
             self.count += 1
             name = re.sub(r"[^A-Za-z0-9]+", "-", reason).strip("-")[:40] or "screen"
-            (SCREENS / f"{self.count:03d}-{name}.png").write_bytes(xwd_to_png(dump))
+            (SCREENS / f"{self.count:04d}-{name}.png").write_bytes(xwd_to_png(dump))
+            for old in sorted(SCREENS.glob("*.png"))[:-MAX_SCREENS]:
+                old.unlink()
+        except (OSError, ValueError, struct.error, subprocess.SubprocessError) as error:
+            if not self.failed:
+                self.failed = True
+                print(f"Screenshot failed ({type(error).__name__}); continuing without screenshots.")
 
 
 # ---------------------------------------------------------------- progress
@@ -269,6 +302,8 @@ def drive(tag, env, before, key, stop, screens):
     shown, clicks, typed, agreed = {}, {}, set(), set()
     game_bytes = other_bytes = 0
     next_scan = began
+    next_beat = began + 15
+    unreadable = None
     others = [ROOT, Path("/tmp")]
     skip = {GAME, PROTON / "releases", SCREENS}
     while not stop():
@@ -276,8 +311,20 @@ def drive(tag, env, before, key, stop, screens):
         if now - began > LIMIT:
             raise Failure("The FS25 updater did not finish within three hours.")
 
-        current = dialogs(tag, env)
-        for top in current:
+        try:
+            current = dialogs(tag, env)
+            unreadable = None
+        except Unreadable as error:
+            if unreadable != str(error):
+                print(f"Could not read the updater dialogs: {error}. Retrying.")
+            unreadable, current = str(error), None
+        if now >= next_beat:
+            next_beat = now + HEARTBEAT
+            titles = visible_windows(env)
+            print(f"Updater running for {int(now - began)} s; visible windows: "
+                  + (", ".join(titles) if titles else "none"))
+            screens.take("status")
+        for top in current or []:
             handle = top["handle"]
             signature = describe(top)
             if shown.get(handle) != signature:
@@ -302,8 +349,9 @@ def drive(tag, env, before, key, stop, screens):
                 click(env, button)
                 clicks[handle] = (count + 1, now)
                 print(f"Clicked: [{clean(label(button['text']))}]")
-        for handle in set(shown) - {top["handle"] for top in current}:
-            del shown[handle]
+        if current is not None:
+            for handle in set(shown) - {top["handle"] for top in current}:
+                del shown[handle]
 
         if now >= next_scan:
             next_scan = now + SCAN_EVERY

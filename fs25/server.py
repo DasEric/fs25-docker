@@ -448,10 +448,11 @@ def run_update(tag, env):
         with interruptible_install(0):
             activate(tag, env)
             update_game(tag, env, STOP.is_set, REQUESTS.version)
-    except Failure as error:
+    except (Failure, OSError, ValueError, subprocess.SubprocessError) as error:
         if STOP.is_set():
             return
-        print(f"FS25 update failed: {error}", file=sys.stderr)
+        reason = error if isinstance(error, Failure) else type(error).__name__
+        print(f"FS25 update failed: {reason}", file=sys.stderr)
     finally:
         REQUESTS.update = False
     if not valid_game(GAME):

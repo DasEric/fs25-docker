@@ -82,7 +82,14 @@ class DialogTests(unittest.TestCase):
         self.assertEqual(result[0]["text"], "text 0")
         self.assertEqual(result[0]["children"][4]["rect"], (5, 2, 3, 4))
         with patch.object(update, "winedbg", side_effect=[LISTING, output.replace("class='Static'", "class='X'")]):
-            self.assertEqual(update.dialogs(common.DEFAULT_PROTON, {}), [])
+            with self.assertRaisesRegex(update.Unreadable, "changed"):
+                update.dialogs(common.DEFAULT_PROTON, {})
+        with patch.object(update, "winedbg", side_effect=update.subprocess.TimeoutExpired("winedbg", 60)):
+            with self.assertRaisesRegex(update.Unreadable, "timed out"):
+                update.dialogs(common.DEFAULT_PROTON, {})
+        with patch.object(update, "winedbg", return_value=""):
+            with self.assertRaisesRegex(update.Unreadable, "no window list"):
+                update.dialogs(common.DEFAULT_PROTON, {})
 
     def test_forward_button_prefers_update_and_never_cancels(self):
         top = dialog("Farming Simulator 25", node("Static", "Ein Update ist verfügbar."),
@@ -119,7 +126,7 @@ class DriverTests(unittest.TestCase):
     def run_drive(self, rounds, fingerprints, written=lambda roots, since, skip=(): 0):
         clock = Clock()
         clicks, typed = [], []
-        screens = Mock()
+        screens = self.screens = Mock()
         with (patch.object(update.time, "monotonic", clock.monotonic),
               patch.object(update.time, "time", clock.time),
               patch.object(update.time, "sleep", clock.sleep),
@@ -128,6 +135,7 @@ class DriverTests(unittest.TestCase):
               patch.object(update, "type_key", side_effect=lambda env, item, key: typed.append(key)),
               patch.object(update, "fingerprint", side_effect=lambda: fingerprints(clock.now)),
               patch.object(update, "written", side_effect=written),
+              patch.object(update, "visible_windows", return_value=["FarmingSimulator2025 64bit"]),
               contextlib.redirect_stdout(io.StringIO()) as log):
             result = update.drive(common.DEFAULT_PROTON, {}, {"exe": "old"}, KEY, lambda: False, screens)
         return result, clicks, typed, log.getvalue(), clock.now - 1000
@@ -164,6 +172,16 @@ class DriverTests(unittest.TestCase):
         stuck = dialog("Farming Simulator 25", node("Button", "OK"))
         _, clicks, _, _, _ = self.run_drive(lambda now, clicks: [stuck], lambda now: {"exe": "old"})
         self.assertEqual(clicks, ["OK"] * update.MAX_CLICKS)
+
+    def test_heartbeat_and_unreadable_dialogs_are_reported(self):
+        def rounds(now, clicks):
+            raise update.Unreadable("winedbg timed out")
+
+        applied, clicks, _, log, elapsed = self.run_drive(rounds, lambda now: {"exe": "old"})
+        self.assertFalse(applied)
+        self.assertEqual(log.count("Could not read the updater dialogs: winedbg timed out"), 1)
+        self.assertIn("visible windows: FarmingSimulator2025 64bit", log)
+        self.assertGreaterEqual(self.screens.take.call_count, update.IDLE // update.HEARTBEAT - 1)
 
     def test_download_progress_keeps_the_updater_alive(self):
         def written(roots, since, skip=()):

@@ -29,7 +29,7 @@ So bedient er den Updater:
 - Er klickt gezielt den Vorwärts-Knopf, etwa Update, Weiter, Installieren, OK oder Fertig. Abbrechen, Nein und Später klickt er nie.
 - Bei einer Key-Abfrage trägt er den Produktschlüssel ein.
 - Alle 10 Sekunden meldet er den Download- und Schreibfortschritt.
-- Von jedem neuen Dialog speichert er einen Screenshot unter `work/update-screens/`.
+- Alle 30 Sekunden meldet er die sichtbaren Fenster und speichert einen Screenshot unter `work/update-screens/`, ebenso bei jedem neuen Dialog. Die neuesten 100 Screenshots bleiben erhalten.
 
 Ändert sich 4 Minuten lang nichts, beendet er den Updater und startet den Server unverändert neu. Die Spielversion steht bei jedem Start in der Konsole (`FS25 version: …`). `/help` listet die Befehle.
 
