@@ -47,6 +47,7 @@ STOP = StopFlag()
 class Requests:
     # Set by the console thread, consumed by the main loop.
     update = False
+    version = None  # game version last reported by the web interface
 
 
 REQUESTS = Requests()
@@ -327,6 +328,16 @@ def autostart(client, username, password, game_port, port_configured, values, pr
         raise Failure("FS25 did not report a running game. Check the web interface and logs.")
 
 
+def report_version(client):
+    try:
+        match = re.search(r"Farming Simulator 25 \(([0-9]+(?:\.[0-9]+){1,3})\)", client.request())
+    except (OSError, ValueError):
+        return
+    if match:
+        REQUESTS.version = match[1]
+        print(f"FS25 version: {match[1]}")
+
+
 def stop_game(client, username, password):
     page = client.login(username, password, timeout=2)
     form = page.find("stop_server")
@@ -436,7 +447,7 @@ def run_update(tag, env):
     try:
         with interruptible_install(0):
             activate(tag, env)
-            update_game(tag, env, STOP.is_set)
+            update_game(tag, env, STOP.is_set, REQUESTS.version)
     except Failure as error:
         if STOP.is_set():
             return
@@ -475,6 +486,7 @@ def serve(tag, env, game_port, web_port, tls_port, tls_on, username, password, a
                           port_configured, values, process)
             except (OSError, ValueError, Failure) as error:
                 print(f"Game autostart failed: {error}. Start it in the FS25 web interface.", file=sys.stderr)
+        report_version(client)
         while process.poll() is None and not REQUESTS.update and not STOP.wait(1):
             pass
         if STOP.is_set():

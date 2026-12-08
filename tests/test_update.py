@@ -1,9 +1,11 @@
 import contextlib
 import io
 from pathlib import Path
+import struct
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
+import zlib
 
 import common
 import server
@@ -11,6 +13,42 @@ import update
 
 
 KEY = "ABCDE-FGHIJ-KLMNO-PQRST"
+
+# Captured from GE-Proton winedbg with winecfg open.
+LISTING = """Window handle        Class Name        Style    WndProc          Thread   Text
+00010020             #32769            96000000 0000000000000000 00000100 -- Empty --
+ 000100b8            XaliaOverlayBox   84000000 0000000000000000 00000144 -- Empty --
+ 000100b6            IME               8c000000 0000000000000000 00000144 Default IME
+ 0001005a            #32770            94c820c4 0000000000000000 000000f8 Wine configura
+  00010078           #32770            50010444 0000000000000000 000000f8 -- Empty --
+   0001007a          Button            50000007 0000000000000000 000000f8 Application se
+   00010082          Static            50020000 0000000000000000 000000f8 Wine can mimic
+   0001008e          Button            58010000 0000000000000000 000000f8 &Remove applic
+  00010062           Button            50030001 0000000000000000 000000f8 OK
+  00010064           Button            50010000 0000000000000000 000000f8 Cancel
+  00020068           Button            48030000 0000000000000000 000000f8 Help
+ 00020072            Wine IME          84000000 0000000000000000 000000f8 -- Empty --
+ 00030030            Shell_TrayWnd     04c80000 0000000000000000 00000100 -- Empty --
+"""
+
+
+def detail(kind, text, rect):
+    left, top, right, bottom = rect
+    return (f"next=0000000000010064  child=0000000000000000  parent=000000000001005A  "
+            f"owner=0000000000000000  class='{kind}'\ninst=00006FFFFF000000  active=0000000000010062  "
+            f"idmenu=00000001\nstyle=0x50030001  exstyle=0x00000004  wndproc=0000000000000000  "
+            f"text='{text}'\nclient={left},{top}-{right},{bottom}  window={left},{top}-{right},{bottom} "
+            f"sysmenu=0000000000000000\nExtra bytes: 97 00 00 82 00 00 00 00\n\n")
+
+
+def node(kind, text, style=0x50010000, rect=(10, 10, 50, 30)):
+    return {"handle": "1", "class": kind, "style": style, "text": text, "rect": rect, "children": []}
+
+
+def dialog(title, *children, handle="100"):
+    top = node("#32770", title, 0x94C820C4, (0, 0, 400, 300))
+    top.update(handle=handle, children=list(children))
+    return top
 
 
 class Clock:
@@ -27,105 +65,117 @@ class Clock:
         self.now += seconds
 
 
-def pe_fixture(version=(1, 26, 0, 0)):
-    a, b, c, d = version
-    return (b"MZ" + bytes(500) + b"\xbd\x04\xef\xfe" + (0x10000).to_bytes(4, "little")
-            + ((a << 16) | b).to_bytes(4, "little") + ((c << 16) | d).to_bytes(4, "little") + bytes(64))
+class DialogTests(unittest.TestCase):
+    def test_tree_keeps_visible_dialogs_and_controls(self):
+        tops = update.parse_tree(LISTING)
+        self.assertEqual([top["handle"] for top in tops], ["0001005a"])
+        self.assertEqual([child["handle"] for child in tops[0]["children"]],
+                         ["00010078", "0001007a", "00010082", "0001008e", "00010062", "00010064"])
+
+    def test_details_are_matched_in_order_and_mismatch_is_discarded(self):
+        tops = update.parse_tree(LISTING)
+        nodes = [tops[0], *tops[0]["children"]]
+        kinds = [item["class"] for item in nodes]
+        output = "".join(detail(kind, f"text {index}", (index, 2, 3, 4)) for index, kind in enumerate(kinds))
+        with patch.object(update, "winedbg", side_effect=[LISTING, output]):
+            result = update.dialogs(common.DEFAULT_PROTON, {})
+        self.assertEqual(result[0]["text"], "text 0")
+        self.assertEqual(result[0]["children"][4]["rect"], (5, 2, 3, 4))
+        with patch.object(update, "winedbg", side_effect=[LISTING, output.replace("class='Static'", "class='X'")]):
+            self.assertEqual(update.dialogs(common.DEFAULT_PROTON, {}), [])
+
+    def test_forward_button_prefers_update_and_never_cancels(self):
+        top = dialog("Farming Simulator 25", node("Static", "Ein Update ist verfügbar."),
+                     node("Button", "&Abbrechen", 0x50010001), node("Button", "OK"),
+                     node("Button", "&Aktualisieren"), node("Button", "Weiter", 0x58010000))
+        self.assertEqual(update.forward_button(top)["text"], "&Aktualisieren")
+        top = dialog("x", node("Button", "Cancel"), node("Button", "Später"), node("Button", "Repair"))
+        self.assertIsNone(update.forward_button(top))
+        top = dialog("x", node("Button", "I accept", 0x50010009), node("Button", "Next >"))
+        self.assertEqual(update.forward_button(top)["text"], "Next >")
+        self.assertEqual([item["text"] for item in update.agree_controls(top)], ["I accept"])
+
+    def test_key_field_needs_a_key_hint_and_one_edit(self):
+        edit = node("Edit", "")
+        self.assertIs(update.key_field(dialog("FarmingSimulator2025 v50006", node("Static", "Product Key:"), edit)), edit)
+        self.assertIsNone(update.key_field(dialog("Farming Simulator 25", node("Static", "Path"), edit)))
+
+    def test_describe_lists_texts_and_buttons(self):
+        text = update.describe(dialog("Farming &Simulator 25", node("Static", "-- Empty --"),
+                                      node("Static", "Neue Version\n1.26"), node("Button", "OK", 0x58010000)))
+        self.assertEqual(text, "Updater dialog: Farming Simulator 25\n  Neue Version 1.26\n  [OK] (disabled)")
+
+    def test_xwd_to_png(self):
+        header = struct.pack(">25I", 100, 7, 2, 24, 2, 1, 0, 0, 32, 0, 32, 24, 8, 5,
+                             0xFF0000, 0xFF00, 0xFF, 8, 256, 0, 2, 1, 0, 0, 0)
+        png = update.xwd_to_png(header + bytes([1, 2, 3, 0, 4, 5, 6, 0]))
+        self.assertTrue(png.startswith(b"\x89PNG"))
+        start = png.index(b"IDAT") + 4
+        length = struct.unpack(">I", png[start - 8:start - 4])[0]
+        self.assertEqual(zlib.decompress(png[start:start + length]), bytes([0, 3, 2, 1, 6, 5, 4]))
 
 
-class FakeDisplay:
-    """xdotool stand-in: windows come and go according to a script."""
-
-    def __init__(self, script):
-        self.script = script  # function(clock_now, actions) -> {id: title}
-        self.actions = []
-        self.clock = None
-
-    def run(self, args, **kwargs):
-        if args[1] == "search":
-            windows = self.script(self.clock.now, self.actions)
-            self.current = windows
-            return Mock(returncode=0, stdout="\n".join(windows))
-        if args[1] == "getwindowname":
-            return Mock(returncode=0, stdout=self.current[args[2]] + "\n")
-        self.actions.append((tuple(args[1:]), kwargs.get("input")))
-        return Mock(returncode=0)
-
-
-class UpdaterTests(unittest.TestCase):
-    def test_reads_pe_file_version(self):
-        with tempfile.TemporaryDirectory() as folder:
-            exe = Path(folder) / "game.exe"
-            exe.write_bytes(pe_fixture())
-            self.assertEqual(update.file_version(exe), "1.26.0.0")
-            exe.write_bytes(b"MZ" + bytes(100))
-            self.assertIsNone(update.file_version(exe))
-
-    def run_drive(self, script, fingerprints, written=lambda roots, since: 0):
+class DriverTests(unittest.TestCase):
+    def run_drive(self, rounds, fingerprints, written=lambda roots, since, skip=(): 0):
         clock = Clock()
-        display = FakeDisplay(script)
-        display.clock = clock
-        self.display = display
+        clicks, typed = [], []
+        screens = Mock()
         with (patch.object(update.time, "monotonic", clock.monotonic),
               patch.object(update.time, "time", clock.time),
               patch.object(update.time, "sleep", clock.sleep),
-              patch.object(update.subprocess, "run", side_effect=display.run),
+              patch.object(update, "dialogs", side_effect=lambda tag, env: rounds(clock.now, clicks)),
+              patch.object(update, "click", side_effect=lambda env, item: clicks.append(item["text"])),
+              patch.object(update, "type_key", side_effect=lambda env, item, key: typed.append(key)),
               patch.object(update, "fingerprint", side_effect=lambda: fingerprints(clock.now)),
               patch.object(update, "written", side_effect=written),
               contextlib.redirect_stdout(io.StringIO()) as log):
-            result = update.drive({}, [Path("game"), Path("prefix")], {"exe": "old"}, KEY, lambda: False)
-        return result, display.actions, log.getvalue(), clock.now - 1000
+            result = update.drive(common.DEFAULT_PROTON, {}, {"exe": "old"}, KEY, lambda: False, screens)
+        return result, clicks, typed, log.getvalue(), clock.now - 1000
 
-    def test_confirms_dialogs_types_key_on_stdin_and_reports_applied_update(self):
-        def script(now, actions):
-            confirmed = sum(1 for args, _ in actions if args[-1] == "Return")
-            if confirmed == 0:
-                return {"11": "Farming Simulator 25 - Update"}
-            if confirmed == 1:
-                return {"12": "FarmingSimulator2025"}
-            if confirmed == 2:
-                return {"13": "Farming Simulator 25 - Update"}
-            return {}
+    def test_walks_through_key_and_update_dialogs(self):
+        key = dialog("FarmingSimulator2025 v50006", node("Static", "Product Key"), node("Edit", ""),
+                     node("Button", "OK"), handle="1")
+        offer = dialog("Farming Simulator 25", node("Static", "Update 1.26 available"),
+                       node("Button", "Update"), node("Button", "Cancel"), handle="2")
+        done = dialog("Farming Simulator 25", node("Static", "Installation successful."),
+                      node("Button", "Fertig"), handle="3")
 
-        def fingerprints(now):
-            return {"exe": "new"} if now > 1100 else {"exe": "old"}
+        def rounds(now, clicks):
+            return [[key], [offer], [done], []][min(len(clicks), 3)]
 
-        applied, actions, log, elapsed = self.run_drive(script, fingerprints)
+        applied, clicks, typed, log, elapsed = self.run_drive(
+            rounds, lambda now: {"exe": "new" if now > 1050 else "old"})
         self.assertTrue(applied)
-        typed = [(args, data) for args, data in actions if args[0] == "type"]
-        self.assertEqual(len(typed), 1)
-        self.assertEqual(typed[0][1], KEY.encode())
-        self.assertNotIn(KEY, " ".join(" ".join(args) for args, _ in actions))
-        self.assertIn("Updater window: Farming Simulator 25 - Update", log)
-        self.assertIn("Product key entered in the updater.", log)
+        self.assertEqual(clicks, ["OK", "Update", "Fertig"])
+        self.assertEqual(typed, [KEY])
+        self.assertIn("Update 1.26 available", log)
+        self.assertIn("Clicked: [Update]", log)
         self.assertGreaterEqual(elapsed, update.SETTLE)
 
-    def test_no_confirmation_while_files_are_written(self):
-        def script(now, actions):
-            return {"11": "Farming Simulator 25 - Update"}
-
-        def written(roots, since, state={"bytes": 0}):
-            state["bytes"] += 64 * update.MIB
-            return state["bytes"] if roots == [Path("prefix")] else 0
-
-        clock_limit = {"calls": 0}
-
-        def fingerprints(now):
-            clock_limit["calls"] += 1
-            if clock_limit["calls"] > 40:
-                raise RuntimeError("stop")
-            return {"exe": "old"}
-
-        with self.assertRaises(RuntimeError):
-            self.run_drive(script, fingerprints, written)
-        self.assertEqual(self.display.actions, [])
-
-    def test_no_update_offered_returns_false_after_idle(self):
-        applied, actions, log, elapsed = self.run_drive(lambda now, actions: {"21": "FarmingSimulator2025"},
-                                                        lambda now: {"exe": "old"})
+    def test_dialog_without_forward_button_is_reported_not_clicked(self):
+        stuck = dialog("Farming Simulator 25", node("Static", "Downloading..."), node("Button", "Abbrechen"))
+        applied, clicks, _, log, elapsed = self.run_drive(lambda now, clicks: [stuck], lambda now: {"exe": "old"})
         self.assertFalse(applied)
+        self.assertEqual(clicks, [])
+        self.assertEqual(log.count("Updater dialog: Farming Simulator 25"), 1)
         self.assertGreaterEqual(elapsed, update.IDLE)
-        self.assertLessEqual(sum(1 for args, _ in actions if args[-1] == "Return"), update.MAX_PRESSES)
+
+    def test_unchanged_dialog_is_clicked_a_limited_number_of_times(self):
+        stuck = dialog("Farming Simulator 25", node("Button", "OK"))
+        _, clicks, _, _, _ = self.run_drive(lambda now, clicks: [stuck], lambda now: {"exe": "old"})
+        self.assertEqual(clicks, ["OK"] * update.MAX_CLICKS)
+
+    def test_download_progress_keeps_the_updater_alive(self):
+        def written(roots, since, skip=()):
+            # A download that runs for 500 s (longer than IDLE) and then stops.
+            return 0 if roots == [common.GAME] else int(min(update.time.time() - 1000, 500) * update.MIB)
+
+        applied, _, _, log, elapsed = self.run_drive(
+            lambda now, clicks: [], lambda now: {"exe": "new" if now > 1500 else "old"},
+            written)
+        self.assertTrue(applied)
+        self.assertGreater(elapsed, 500)
+        self.assertIn("MiB downloaded/unpacked", log)
 
 
 class ConsoleTests(unittest.TestCase):
@@ -134,13 +184,13 @@ class ConsoleTests(unittest.TestCase):
 
     def test_update_command_sets_one_request(self):
         with contextlib.redirect_stdout(io.StringIO()) as log:
-            server.console(io.StringIO("\n/help\n/update\r\nupdate\nfoo\n"))
+            server.console(io.StringIO("﻿/help\n/update\r\nupdate\nfoo\n"))
         self.assertTrue(server.REQUESTS.update)
         output = log.getvalue()
         self.assertIn("FS25 update requested", output)
         self.assertIn("already pending", output)
         self.assertIn("Unknown command", output)
-        self.assertIn("/update", output)
+        self.assertNotIn("Unknown command", output.splitlines()[0])
 
     def test_start_loop_updates_and_restarts(self):
         calls = []
@@ -168,15 +218,25 @@ class ConsoleTests(unittest.TestCase):
             self.assertEqual(server.start(), 0)
         self.assertEqual(calls, ["serve", "update", "serve"])
 
-    def test_failed_update_keeps_server_startable(self):
+    def test_failed_update_keeps_server_startable_and_passes_version(self):
+        server.REQUESTS.version = "1.25.1.0"
         with (patch.object(server, "activate"),
-              patch.object(server, "update_game", side_effect=common.Failure("boom")),
+              patch.object(server, "update_game", side_effect=common.Failure("boom")) as run,
               patch.object(server, "valid_game", return_value=True),
               contextlib.redirect_stderr(io.StringIO()) as errors):
             server.REQUESTS.update = True
             server.run_update(common.DEFAULT_PROTON, {})
         self.assertFalse(server.REQUESTS.update)
+        self.assertEqual(run.call_args.args[3], "1.25.1.0")
         self.assertIn("FS25 update failed: boom", errors.getvalue())
+
+    def test_version_is_read_from_the_web_interface(self):
+        client = Mock()
+        client.request.return_value = "<td>Game</td><td>Farming Simulator 25 (1.25.1.0)</td>"
+        with contextlib.redirect_stdout(io.StringIO()) as log:
+            server.report_version(client)
+        self.assertEqual(server.REQUESTS.version, "1.25.1.0")
+        self.assertIn("FS25 version: 1.25.1.0", log.getvalue())
 
 
 if __name__ == "__main__":
