@@ -14,9 +14,10 @@ import time
 from xml.etree import ElementTree as ET
 
 from common import (GAME, PROFILE, ROOT, Failure, atomic_file, compat, product_key, proton, proton_env,
-                    run_proton, secret, stop_wine, terminate, xvfb)
+                    run_proton, secret, stop_wine, terminate, valid_game, xvfb)
 from dlc import activate_configured, prepare_for_reinstall
 from install import drop_volume_root, install, installed
+from update import update_game
 from web import Forms, Web, start_payload
 
 
@@ -41,6 +42,37 @@ class StopFlag:
 
 
 STOP = StopFlag()
+
+
+class Requests:
+    # Set by the console thread, consumed by the main loop.
+    update = False
+
+
+REQUESTS = Requests()
+HELP = "Console commands: /update (stop, update FS25 with the GIANTS updater, restart), /help"
+
+
+def console(stream=None):
+    """Read the commands Pterodactyl writes to the container's stdin."""
+    stream = stream or sys.stdin
+    try:
+        for line in stream:
+            command = line.replace("﻿", "").strip().lower()
+            if not command:
+                continue
+            if command in ("/update", "update"):
+                if REQUESTS.update:
+                    print("An FS25 update is already pending.")
+                else:
+                    REQUESTS.update = True
+                    print("FS25 update requested: stopping the server, then running the GIANTS updater.")
+            elif command in ("/help", "help"):
+                print(HELP)
+            else:
+                print(f"Unknown command. {HELP}")
+    except (OSError, ValueError):
+        pass
 
 
 def port(variable, fallback):
@@ -389,6 +421,33 @@ def start():
     auto = flag("FS25_AUTOSTART", "true")
     values = overrides() if auto else {}
     env = proton_env(tag)
+    while True:
+        if REQUESTS.update:
+            run_update(tag, env)
+            if STOP.is_set():
+                return 0
+            print("Starting the FS25 dedicated server again.")
+        result = serve(tag, env, game_port, web_port, tls_port, tls_on, username, password, auto, values)
+        if result is not None:
+            return result
+
+
+def run_update(tag, env):
+    try:
+        with interruptible_install(0):
+            activate(tag, env)
+            update_game(tag, env, STOP.is_set)
+    except Failure as error:
+        if STOP.is_set():
+            return
+        print(f"FS25 update failed: {error}", file=sys.stderr)
+    finally:
+        REQUESTS.update = False
+    if not valid_game(GAME):
+        raise Failure("The FS25 game files are incomplete after the update. Run Reinstall.")
+
+
+def serve(tag, env, game_port, web_port, tls_port, tls_on, username, password, auto, values):
     logs = prepare_profile(tag, env)
     configure_web(web_port, tls_port, tls_on, username, password)
     port_configured = configure_game_port(game_port)
@@ -416,13 +475,15 @@ def start():
                           port_configured, values, process)
             except (OSError, ValueError, Failure) as error:
                 print(f"Game autostart failed: {error}. Start it in the FS25 web interface.", file=sys.stderr)
-        while process.poll() is None and not STOP.wait(1):
+        while process.poll() is None and not REQUESTS.update and not STOP.wait(1):
             pass
         if STOP.is_set():
             return 0
+        if REQUESTS.update:
+            return None
         raise Failure(f"The dedicated server exited unexpectedly (Proton exit: {process.returncode}).")
     finally:
-        if STOP.is_set() and client is not None and process.poll() is None:
+        if (STOP.is_set() or REQUESTS.update) and client is not None and process.poll() is None:
             try:
                 stop_game(client, username, password or web_password())
             except (OSError, ValueError, Failure):
@@ -443,6 +504,7 @@ def main():
             return 0
         for sig in (signal.SIGTERM, signal.SIGINT):
             signal.signal(sig, lambda *_: STOP.set())
+        threading.Thread(target=console, daemon=True).start()
         return start()
     except Failure as error:
         if STOP.is_set():

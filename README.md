@@ -18,7 +18,13 @@ Schlüssel nur pro Server eintragen, nie als Standardwert im öffentlichen Egg. 
 
 Die Namen müssen übereinstimmen. Als Quelle gehen direkte GIANTS-`.exe`-/`.img`-Links oder hochgeladene Dateien relativ zu `dlc-installers/`. Ohne Quelle sucht das Egg die DLCs zum jeweiligen Key im GIANTS-Portal. Nach Änderungen neu starten; um Downloads mit unveränderten Links oder Dateinamen zu aktualisieren, **Reinstall** ausführen. Das Egg installiert DLCs im selben Proton-Prefix, aktiviert sie über die offiziellen Installer und überspringt bereits verifizierte DLCs. Das Entfernen eines Listeneintrags deinstalliert nichts.
 
-Spielstände und Mods liegen unter `profile/`. Vor einem Spiel- oder Proton-Update den Server stoppen und das Volume sichern; Updates werden per **Reinstall** ausgeführt.
+Spielstände und Mods liegen unter `profile/`.
+
+## Spiel-Updates
+
+Bei laufendem Server in der Pterodactyl-Konsole `/update` eingeben. Der Server stoppt das Spiel über das Webinterface und beendet den Dedicated Server. Danach startet er `FarmingSimulator2025.exe` in der virtuellen Anzeige, damit der GIANTS-Updater läuft. Er bestätigt die Update-Dialoge, trägt bei einer Key-Abfrage den Produktschlüssel ein und startet den Server anschließend neu. In der Konsole erscheinen die Titel der Updater-Fenster, jede Bestätigung und alle 10 Sekunden der Download- und Schreibfortschritt. Bietet der Updater nach 3 Minuten nichts an, startet der Server unverändert neu. Am Ende steht die Versionsnummer vorher und nachher, z. B. `1.25.1.0 -> 1.26.0.0`. `/help` listet die Befehle.
+
+Während eines Updates den Server nicht stoppen. Vorher das Volume sichern. Ist die Installation danach unvollständig, hilft **Reinstall**: Es lädt das aktuelle Vollimage von GIANTS. Proton-Updates laufen weiterhin über **Reinstall**.
 
 ## Image-Build
 
